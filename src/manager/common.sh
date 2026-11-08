@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # V2bX Integrated Manager - MPL-2.0; see vendor/v2bx-script/UPSTREAM.md.
 set -uo pipefail
-MANAGER_VERSION=3.8.1
+MANAGER_VERSION=3.8.2
 M_CONFIG=/etc/V2bX
 M_BINARY=/usr/local/V2bX
 M_UNIT=/etc/systemd/system/V2bX.service
@@ -45,8 +45,10 @@ m_ask() { m_paint '1;36' '  › ' >&9; m_paint '1;37' "$1：" >&9; IFS= read -r 
 m_confirm() { m_ask "$1 [y/N]" && [[ $M_REPLY == [yY] ]]; }
 m_secret() { m_ask "$1"; }
 m_fetch() {
+    local url=$1 output=$2
+    shift 2
     curl -q --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
-        --connect-timeout 15 --max-time 300 --retry 2 --output "$2" "$1"
+        --connect-timeout 15 --max-time 300 --retry 2 "$@" --output "$output" "$url"
 }
 m_platform() {
     [[ $(uname -s) == Linux && -d /run/systemd/system ]] || { m_error '需要由 systemd 管理的 Linux；暂不支持 Alpine/OpenRC 或普通 Docker。'; return 1; }

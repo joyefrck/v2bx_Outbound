@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # V2bX Integrated Manager - MPL-2.0; see vendor/v2bx-script/UPSTREAM.md.
 set -uo pipefail
-MANAGER_VERSION=3.8.1
+MANAGER_VERSION=3.8.2
 M_CONFIG=/etc/V2bX
 M_BINARY=/usr/local/V2bX
 M_UNIT=/etc/systemd/system/V2bX.service
@@ -45,8 +45,10 @@ m_ask() { m_paint '1;36' '  › ' >&9; m_paint '1;37' "$1：" >&9; IFS= read -r 
 m_confirm() { m_ask "$1 [y/N]" && [[ $M_REPLY == [yY] ]]; }
 m_secret() { m_ask "$1"; }
 m_fetch() {
+    local url=$1 output=$2
+    shift 2
     curl -q --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
-        --connect-timeout 15 --max-time 300 --retry 2 --output "$2" "$1"
+        --connect-timeout 15 --max-time 300 --retry 2 "$@" --output "$output" "$url"
 }
 m_platform() {
     [[ $(uname -s) == Linux && -d /run/systemd/system ]] || { m_error '需要由 systemd 管理的 Linux；暂不支持 Alpine/OpenRC 或普通 Docker。'; return 1; }
@@ -610,15 +612,37 @@ m_core_release() {
         }
     fi
 }
+m_core_asset() {
+    local stage=$1 name=$2 output=$3 tag base asset_id api
+    tag=$(jq -er '.tag_name' "$stage/release.json") || return 1
+    [[ $tag =~ ^core-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    base="https://github.com/$M_CORE_REPO/releases/download/$tag"
+    if m_fetch "$base/$name" "$output" && [[ -s $output ]]; then return 0; fi
+    rm -f -- "$output"
+    # Use only the selected release's unique uploaded asset ID. Construct the
+    # API URL ourselves rather than following a URL supplied in the metadata.
+    asset_id=$(jq -er --arg name "$name" '
+      [.assets[]? | select(.name==$name)] | select(length==1) | .[0] |
+      select(.state=="uploaded") | .id |
+      select(type=="number" and .>0 and .==floor) | tostring
+    ' "$stage/release.json") && [[ $asset_id =~ ^[1-9][0-9]*$ ]] || {
+        m_error "发布文件下载失败：${base}/${name}；缺少唯一有效的官方 API 资产。"; return 1;
+    }
+    api="https://api.github.com/repos/$M_CORE_REPO/releases/assets/$asset_id"
+    printf '常规下载失败，改用 GitHub 官方 API：%s\n' "$name" >&2
+    if m_fetch "$api" "$output" --header 'Accept: application/octet-stream' && [[ -s $output ]]; then return 0; fi
+    rm -f -- "$output"
+    m_error "发布文件下载失败：${base}/${name}；官方 API 也未成功：${api}"
+}
 m_core_manifest() {
-    local stage=$1 requested=${2:-} arch tag base manifest
+    local stage=$1 requested=${2:-} arch tag manifest
     arch=$(m_arch) || return 1
     m_core_release "$stage/release.json" "$requested" || return 1
     tag=$(jq -er '.tag_name' "$stage/release.json") || return 1
     [[ $tag =~ ^core-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-    base="https://github.com/$M_CORE_REPO/releases/download/$tag"
     manifest="manifest-linux-$arch.json"
-    m_fetch "$base/$manifest" "$stage/manifest.json" && m_fetch "$base/$manifest.sig" "$stage/manifest.sig" || return 1
+    m_core_asset "$stage" "$manifest" "$stage/manifest.json" &&
+        m_core_asset "$stage" "$manifest.sig" "$stage/manifest.sig" || return 1
     m_core_public_key > "$stage/public.pem" || return 1
     openssl dgst -sha256 -verify "$stage/public.pem" -signature "$stage/manifest.sig" "$stage/manifest.json" >/dev/null 2>&1 || {
         m_error '内核清单签名校验失败，未安装。'; return 1;
@@ -639,7 +663,7 @@ m_prepare_core() {
     arch=$(m_arch) || return 1
     tag=$(jq -er '.tag' "$stage/manifest.json") || return 1
     printf '正在下载已验证内核 %s（Linux %s）……\n' "$tag" "$arch"
-    m_fetch "https://github.com/$M_CORE_REPO/releases/download/$tag/V2bX-linux-$arch.zip" "$stage/core.zip" || return 1
+    m_core_asset "$stage" "V2bX-linux-$arch.zip" "$stage/core.zip" || return 1
     expected=$(jq -er '.sha256' "$stage/manifest.json") || return 1
     [[ $(m_core_file_hash "$stage/core.zip") == "$expected" ]] || { m_error '发布包摘要不符。'; return 1; }
     unzip -tq "$stage/core.zip" >/dev/null && unzip -Z1 "$stage/core.zip" > "$stage/entries" || return 1

@@ -48,6 +48,55 @@ m_prepare_core "$fixture/stage"
         (self.root/'manifest.json').write_text(json.dumps(self.manifest))
         subprocess.run(['openssl','dgst','-sha256','-sign',str(self.root/'key'),'-out',str(self.root/'manifest.sig'),str(self.root/'manifest.json')],check=True,capture_output=True)
 
+    def fallback_release(self):
+        script = self.release()
+        names = ['manifest-linux-amd64.json', 'manifest-linux-amd64.json.sig', 'V2bX-linux-amd64.zip']
+        (self.root/'release-metadata.json').write_text(json.dumps({
+            'tag_name': 'core-v1.0.0',
+            'assets': [{'id': i, 'name': name, 'state': 'uploaded'} for i, name in enumerate(names, 1)],
+        }))
+        return script.replace('m_prepare_core "$fixture/stage"', '''
+eval "$(declare -f m_fetch | sed '1s/m_fetch/fixture_fetch/')"
+m_core_release() { cp "$fixture/release-metadata.json" "$1"; }
+m_fetch() {
+    case $1 in
+        https://github.com/*) printf partial > "$2"; return 22;;
+        https://api.github.com/repos/joyefrck/v2bx_Outbound/releases/assets/*)
+            [[ $# == 4 && $3 == --header && $4 == 'Accept: application/octet-stream' ]] || return 97
+            case ${1##*/} in
+                1) file=manifest-linux-amd64.json;;
+                2) file=manifest-linux-amd64.json.sig;;
+                3) file=V2bX-linux-amd64.zip;;
+                *) return 98;;
+            esac
+            fixture_fetch "https://github.com/joyefrck/v2bx_Outbound/releases/download/core-v1.0.0/$file" "$2";;
+        *) return 99;;
+    esac
+}
+m_prepare_core "$fixture/stage"
+''')
+
+    def test_all_signed_bundle_files_can_use_api_fallback(self):
+        r = self.run_shell(self.fallback_release())
+        self.assertEqual(r.stderr.count('改用 GitHub 官方 API'), 3)
+        self.assertTrue((self.root/'stage/new/core-manifest.sig').exists())
+
+    def test_api_fallback_still_rejects_bad_signature(self):
+        script = self.fallback_release()
+        (self.root/'manifest.sig').write_bytes(b'bad signature')
+        r = self.run_shell(script, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('签名', r.stderr)
+        self.assertFalse((self.root/'stage/new').exists())
+
+    def test_api_fallback_still_rejects_bad_package_checksum(self):
+        script = self.fallback_release()
+        (self.root/'core.zip').write_bytes(b'corrupt')
+        r = self.run_shell(script, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('摘要', r.stderr)
+        self.assertFalse((self.root/'stage/new').exists())
+
     def test_valid_signed_bundle_has_measured_core_info(self):
         self.run_shell(self.release())
         self.assertTrue((self.root/'stage/new/core-manifest.sig').exists())
@@ -108,6 +157,81 @@ m_core_release "$M_CONFIG/release.json"
 m_fetch() { echo '[{"tag_name":"core-v9.0.0","draft":false,"prerelease":true,"published_at":"2026-09-14"},{"tag_name":"tools-v9.0.0","draft":false,"prerelease":false,"published_at":"2026-09-14"},{"tag_name":"core-v1.0.0","draft":false,"prerelease":false,"published_at":"2026-09-13"}]' > "$2"; }
 m_core_release "$M_CONFIG/release.json" && [[ $(jq -r .tag_name "$M_CONFIG/release.json") == core-v1.0.0 ]]
 ''')
+
+class CoreAssetDownloadTests(unittest.TestCase):
+    setUp = test_manager.ManagerTests.setUp
+    run_shell = test_manager.ManagerTests.run_shell
+
+    def download(self, scenario='fallback', assets=None):
+        name = 'manifest-linux-amd64.json'
+        if assets is None:
+            assets = [{'name': name, 'id': 123, 'state': 'uploaded', 'url': 'https://untrusted.invalid/payload'}]
+        (self.cfg/'release.json').write_text(json.dumps({'tag_name': 'core-v1.0.0', 'assets': assets}))
+        r = self.run_shell('''
+scenario=''' + scenario + '''
+curl() {
+    local output='' url='' header=''
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --output) output=$2; shift;;
+            --header) header=$2; shift;;
+            https://*) url=$1;;
+        esac
+        shift
+    done
+    printf '%s|%s\\n' "$url" "$header" >> "$M_CONFIG/requests"
+    printf partial > "$output"
+    [[ $scenario != fail ]] || return 22
+    if [[ $url == https://github.com/* && $scenario != direct ]]; then
+        [[ $scenario != empty ]] || { : > "$output"; return 0; }
+        return 22
+    fi
+    [[ $scenario != empty ]] || { : > "$output"; return 0; }
+    printf verified > "$output"
+}
+m_core_asset "$M_CONFIG" manifest-linux-amd64.json "$M_CONFIG/payload"
+''', check=False)
+        requests = (self.cfg/'requests').read_text().splitlines()
+        return r, requests
+
+    def test_504_uses_official_api_id_and_octet_stream_header(self):
+        r, requests = self.download()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(requests, [
+            'https://github.com/joyefrck/v2bx_Outbound/releases/download/core-v1.0.0/manifest-linux-amd64.json|',
+            'https://api.github.com/repos/joyefrck/v2bx_Outbound/releases/assets/123|Accept: application/octet-stream',
+        ])
+        self.assertEqual((self.cfg/'payload').read_bytes(), b'verified')
+
+    def test_direct_success_does_not_use_api(self):
+        r, requests = self.download('direct')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(requests), 1)
+
+    def test_both_paths_fail_and_partial_file_is_removed(self):
+        r, requests = self.download('fail')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(requests), 2)
+        self.assertIn('manifest-linux-amd64.json', r.stderr)
+        self.assertFalse((self.cfg/'payload').exists())
+
+    def test_empty_responses_are_not_success(self):
+        r, requests = self.download('empty')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(requests), 2)
+        self.assertFalse((self.cfg/'payload').exists())
+
+    def test_missing_duplicate_or_invalid_asset_never_calls_api(self):
+        asset = {'name': 'manifest-linux-amd64.json', 'id': 123, 'state': 'uploaded'}
+        for assets in ([], [asset, asset], [dict(asset, id=-1)], [dict(asset, id='123')],
+                       [dict(asset, id=1.5)], [dict(asset, state='new')], [dict(asset, name='other.json')]):
+            with self.subTest(assets=assets):
+                (self.cfg/'requests').unlink(missing_ok=True)
+                r, requests = self.download(assets=assets)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(len(requests), 1)
+                self.assertFalse((self.cfg/'payload').exists())
+
 
 class CoreTransactionTests(unittest.TestCase):
     setUp=test_manager.ManagerTests.setUp
