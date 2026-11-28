@@ -89,6 +89,12 @@ CentOS 7 的 systemd 为 219，不支持 `Type=exec`、`RuntimeMaxSec` 和 `syst
 
 **从 3.5.2 或更早版本升级：** 先选择旧菜单的 **13. 更新管理工具（含 SOCKS 助手）** 并确认一次，即可进入新版菜单；此后使用菜单 12 更新。也可以运行 `v2bx update_shell` 更新后再运行 `v2bx`。管理工具更新不修改节点配置、不重启 V2bX 服务。
 
+### Xray 长连接空闲超时（管理工具 3.9.0）
+
+旧版管理工具生成的 Xray 内核没有写 `XrayConnectionConfig`，V2bX 会使用自带默认值：连接 **30 秒**没有数据就断开（Xray 原生为 300 秒），空闲的 SSH、推送、游戏和 WebSocket 等长连接会被提前切断；经 SOCKS 出口的连接同样受影响。sing 内核没有这个限制；HY2 的 QUIC 空闲超时由客户端心跳维持，不属于此问题。
+
+3.9.0 起，新生成或新增的 Xray 内核写入 `connIdle: 300`，handshake 4、uplinkOnly 2、downlinkOnly 4、bufferSize 64 保持 V2bX 原值。已有安装在更新管理工具时不会自动重启；重新打开菜单时，如果检测到仍缺少 `connIdle` 的 Xray 内核，会说明影响并询问是否立即修改。确认后备份 `config.json`，官方内核先离线预检查，再重启服务并做运行检查，失败自动恢复原配置。已手动设置的 `connIdle` 不会改动。选择跳过后菜单不再提醒，之后可运行 `v2bx xray-idle`。此修改只涉及配置，继续使用 `core-v1.1.0`。
+
 ```bash
 v2bx install           # 首次安装与配置向导
 v2bx generate          # 共用节点向导
@@ -98,6 +104,7 @@ v2bx core-versions     # 实际安装 / 官方稳定 / 已适配版本
 v2bx core-job          # 查看后台任务结果
 v2bx core-rollback     # 后台回滚到更新前内核
 v2bx update_shell      # 更新本仓库管理工具
+v2bx xray-idle         # 将已有 Xray 内核的空闲超时从 30 秒改为 300 秒（需重启）
 v2bx --help
 ```
 

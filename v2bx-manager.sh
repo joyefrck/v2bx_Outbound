@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # V2bX Integrated Manager - MPL-2.0; see vendor/v2bx-script/UPSTREAM.md.
 set -uo pipefail
-MANAGER_VERSION=3.8.3
+MANAGER_VERSION=3.9.0
 M_CONFIG=/etc/V2bX
 M_BINARY=/usr/local/V2bX
 M_UNIT=/etc/systemd/system/V2bX.service
@@ -500,9 +500,14 @@ m_collect_nodes() {
 }
 m_core_filter() {
     cat <<'JQ'
+# V2bX's built-in Xray policy closes connections after 30 s without traffic; Xray uses 300 s.
+# Keep V2bX's other values so only the idle timeout changes.
+def xray_connection: {handshake:4,connIdle:300,uplinkOnly:2,downlinkOnly:4,bufferSize:64};
+def xray_idle_missing: .Type=="xray" and ((.XrayConnectionConfig|type)!="object" or (.XrayConnectionConfig|has("connIdle")|not));
 def core_config($root):
     if .=="xray" then {Type:.,Log:{Level:"error",ErrorPath:($root+"/error.log")},
-      DnsConfigPath:($root+"/dns.json"),OutboundConfigPath:($root+"/custom_outbound.json"),RouteConfigPath:($root+"/route.json")}
+      DnsConfigPath:($root+"/dns.json"),OutboundConfigPath:($root+"/custom_outbound.json"),RouteConfigPath:($root+"/route.json"),
+      XrayConnectionConfig:xray_connection}
     elif .=="sing" then {Type:.,Log:{Level:"error",Timestamp:true},
       NTP:{Enable:false,Server:"time.apple.com",ServerPort:0},OriginalPath:($root+"/sing_origin.json")}
     else {Type:.,Log:{Level:"error"}} end;
@@ -516,6 +521,80 @@ m_build_config() {
     rm "$candidate/cores.jq"
     rm "$candidate/nodes.jsonl"
     write_route_templates "$candidate"
+}
+m_xray_idle_pending() {
+    [[ -f $M_CONFIG/config.json && ! -L $M_CONFIG/config.json ]] || return 1
+    jq -e "$(m_core_filter) any(.Cores[]?; xray_idle_missing)" "$M_CONFIG/config.json" >/dev/null 2>&1
+}
+# Existing installs keep V2bX's 30 s idle default until their Xray cores name connIdle.
+# Values the administrator already set are kept; only absent connIdle becomes 300.
+m_xray_idle_migrate() (
+    umask 077
+    m_need_install && m_lock && m_standard_config || exit 1
+    m_xray_idle_pending || { m_line 37 '  Xray 空闲超时已配置，无需修改。'; exit 0; }
+    stage=''; backup=''; armed=false; was_active=false; count=0; before=''
+    M_FILES=(config.json)
+    stage=$(mktemp -d "$M_CONFIG/.manager-idle.XXXXXX") || exit 1
+    m_idle_cleanup() {
+        local code=$?
+        trap - EXIT; trap '' HUP INT TERM
+        if [[ $armed == true ]]; then
+            if systemctl stop V2bX && m_restore_files "$backup"; then
+                if [[ $was_active == true ]]; then systemctl start V2bX || true; fi
+                printf '空闲超时修改未完成，已恢复原配置。备份：%s\n' "$backup"
+            else printf '恢复不完整，请保持服务停止并检查备份：%s\n' "$backup" >&2; fi
+            code=1
+        fi
+        rm -rf "$stage"
+        exit "$code"
+    }
+    trap m_idle_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    before=$(m_core_file_hash "$M_CONFIG/config.json")
+    { m_core_filter; printf '%s\n' '.Cores |= map(if xray_idle_missing then
+        .XrayConnectionConfig = (xray_connection + (if (.XrayConnectionConfig|type)=="object" then .XrayConnectionConfig else {} end) + {connIdle:300})
+        else . end)'; } > "$stage/idle.jq" || exit 1
+    jq -f "$stage/idle.jq" "$M_CONFIG/config.json" > "$stage/config.json" || exit 1
+    jq -e --slurpfile old "$M_CONFIG/config.json" \
+        '($old[0]|del(.Cores[]?.XrayConnectionConfig)) == del(.Cores[]?.XrayConnectionConfig)' "$stage/config.json" >/dev/null || {
+        m_error '无法安全生成新配置，未修改。'; exit 1;
+    }
+    count=$(jq "$(m_core_filter) [.Cores[]?|select(xray_idle_missing)]|length" "$M_CONFIG/config.json") || exit 1
+    m_section 'Xray 长连接空闲超时'
+    m_line 33 "  ! ${count} 个 Xray 内核仍使用 V2bX 默认的 30 秒空闲超时（Xray 原生为 300 秒）。"
+    m_line 37 '  连接 30 秒没有数据就会被断开，空闲的 SSH、推送、游戏等长连接会被提前切断。'
+    m_line 37 '  将 connIdle 改为 300 秒，其余超时及缓冲保持原值；已手动设置的值不变。'
+    m_line 37 '  需要重启整个 V2bX 服务，现有连接会短暂中断；失败自动恢复原配置。'
+    m_confirm '现在修改并重启 V2bX？' || {
+        : > "$M_CONFIG/.xray-idle-skipped"
+        m_line 37 '  已跳过，菜单不再提醒；之后可运行 v2bx xray-idle 修改。'
+        exit 0
+    }
+    if [[ -f $M_BINARY/core-manifest.json ]]; then
+        (cd "$M_BINARY" && timeout 45 "$M_BINARY/V2bX" check-config -c "$stage/config.json") || {
+            m_error '新配置本地预检查失败，服务未停止，配置未修改。'; exit 1;
+        }
+    fi
+    [[ $(m_core_file_hash "$M_CONFIG/config.json") == "$before" ]] || { m_error '主配置已被其他操作修改，未覆盖。'; exit 1; }
+    [[ ! -L $M_CONFIG/manager-backups ]] || exit 1
+    mkdir -p "$M_CONFIG/manager-backups" && chmod 700 "$M_CONFIG/manager-backups" || exit 1
+    backup="$M_CONFIG/manager-backups/xray-idle-$(date +%Y%m%d-%H%M%S)-${stage##*.}"
+    m_snapshot "$backup" || exit 1
+    systemctl is-active --quiet V2bX && was_active=true
+    armed=true
+    systemctl stop V2bX || exit 1
+    install -m 600 "$stage/config.json" "$M_CONFIG/config.json" || exit 1
+    if [[ $was_active == true ]]; then systemctl start V2bX && m_health || { m_diagnose; exit 1; }; fi
+    armed=false
+    rm -f "$M_CONFIG/.xray-idle-skipped"
+    m_line '1;32' '  ✓ Xray 空闲超时已改为 300 秒，服务运行检查通过。'
+    m_line 36 "  备份：${backup}"
+)
+# Offered once when the menu opens, so updating the tools alone never restarts nodes.
+m_offer_xray_idle() {
+    m_installed && [[ ! -e $M_CONFIG/.xray-idle-skipped ]] && m_xray_idle_pending || return 0
+    m_xray_idle_migrate || true
 }
 # Save all overwritten files, including absence and original ownership/mode.
 m_snapshot() {
@@ -1534,6 +1613,7 @@ m_logs() (
 )
 m_menu() {
     local choice
+    m_offer_xray_idle
     while true; do
         m_banner
         m_show_status
@@ -1585,25 +1665,26 @@ m_help() {
       'v2bx core-job        查看后台更新或回滚结果' \
       'v2bx core-rollback   后台回滚到上次更新前的内核' \
       'v2bx update_shell   更新本仓库管理工具与助手' \
+      'v2bx xray-idle      将 Xray 空闲超时从 30 秒改为 300 秒（需重启）' \
       'v2bx start|stop|restart|status|enable|disable|log|config|uninstall|x25519|version' \
       'v2bx --version      查看管理工具版本；v2bx-socks 保持兼容'
 }
 m_main() {
     if [[ ${1:-} == __core-worker ]]; then m_core_job_worker "${2:-}"; return $?; fi
     case ${1:-} in --help|-h) m_help; return 0;; --version) printf '%s\n' "$MANAGER_VERSION"; return 0;;
-        ''|install|generate|socks|update|core-versions|core-job|core-rollback|update_shell|start|stop|restart|status|enable|disable|log|config|uninstall|x25519|version) ;;
+        ''|install|generate|socks|update|core-versions|core-job|core-rollback|update_shell|xray-idle|start|stop|restart|status|enable|disable|log|config|uninstall|x25519|version) ;;
         *) m_help; return 1;; esac
     [[ $EUID == 0 ]] || { m_error '请使用 root 用户运行。'; return 1; }
     m_platform && m_dependencies || return 1
     umask 077
-    case ${1:-} in ''|install|generate|socks|update_shell|config|uninstall)
+    case ${1:-} in ''|install|generate|socks|update_shell|xray-idle|config|uninstall)
         exec 9<>/dev/tty || { m_error '请在交互终端运行。'; return 1; };; esac
     case ${1:-} in
         '') m_menu;; install) m_install_flow "${2:-}";;
         generate) m_generate && [[ -f $M_CONFIG/config.json ]] && m_offer_socks;;
         socks) m_socks;; update) m_core_job_submit update "${2:-}";;
         core-versions) m_core_versions;; core-job) m_core_job_show;; core-rollback) m_core_job_submit rollback;;
-        update_shell) m_update_tools;; start|stop|restart|enable|disable) m_service "$1";;
+        update_shell) m_update_tools;; xray-idle) m_xray_idle_migrate;; start|stop|restart|enable|disable) m_service "$1";;
         status) systemctl status V2bX --no-pager;; log) m_logs;;
         config) m_edit;; uninstall) m_uninstall;; x25519|version) m_need_install && "$M_BINARY/V2bX" "$1";;
     esac

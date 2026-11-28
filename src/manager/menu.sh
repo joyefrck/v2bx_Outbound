@@ -105,6 +105,7 @@ m_logs() (
 )
 m_menu() {
     local choice
+    m_offer_xray_idle
     while true; do
         m_banner
         m_show_status
@@ -156,25 +157,26 @@ m_help() {
       'v2bx core-job        查看后台更新或回滚结果' \
       'v2bx core-rollback   后台回滚到上次更新前的内核' \
       'v2bx update_shell   更新本仓库管理工具与助手' \
+      'v2bx xray-idle      将 Xray 空闲超时从 30 秒改为 300 秒（需重启）' \
       'v2bx start|stop|restart|status|enable|disable|log|config|uninstall|x25519|version' \
       'v2bx --version      查看管理工具版本；v2bx-socks 保持兼容'
 }
 m_main() {
     if [[ ${1:-} == __core-worker ]]; then m_core_job_worker "${2:-}"; return $?; fi
     case ${1:-} in --help|-h) m_help; return 0;; --version) printf '%s\n' "$MANAGER_VERSION"; return 0;;
-        ''|install|generate|socks|update|core-versions|core-job|core-rollback|update_shell|start|stop|restart|status|enable|disable|log|config|uninstall|x25519|version) ;;
+        ''|install|generate|socks|update|core-versions|core-job|core-rollback|update_shell|xray-idle|start|stop|restart|status|enable|disable|log|config|uninstall|x25519|version) ;;
         *) m_help; return 1;; esac
     [[ $EUID == 0 ]] || { m_error '请使用 root 用户运行。'; return 1; }
     m_platform && m_dependencies || return 1
     umask 077
-    case ${1:-} in ''|install|generate|socks|update_shell|config|uninstall)
+    case ${1:-} in ''|install|generate|socks|update_shell|xray-idle|config|uninstall)
         exec 9<>/dev/tty || { m_error '请在交互终端运行。'; return 1; };; esac
     case ${1:-} in
         '') m_menu;; install) m_install_flow "${2:-}";;
         generate) m_generate && [[ -f $M_CONFIG/config.json ]] && m_offer_socks;;
         socks) m_socks;; update) m_core_job_submit update "${2:-}";;
         core-versions) m_core_versions;; core-job) m_core_job_show;; core-rollback) m_core_job_submit rollback;;
-        update_shell) m_update_tools;; start|stop|restart|enable|disable) m_service "$1";;
+        update_shell) m_update_tools;; xray-idle) m_xray_idle_migrate;; start|stop|restart|enable|disable) m_service "$1";;
         status) systemctl status V2bX --no-pager;; log) m_logs;;
         config) m_edit;; uninstall) m_uninstall;; x25519|version) m_need_install && "$M_BINARY/V2bX" "$1";;
     esac
