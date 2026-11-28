@@ -76,7 +76,7 @@ def build(out, arch, target_os, build_only):
         (out/'build-info.json').write_text(json.dumps(info,sort_keys=True,indent=2)+'\n')
         shutil.copyfile(RUNTIME/'cores.lock.json',out/'cores.lock.json')
         for filename,geo in lock['geo'].items():
-            subprocess.run(['curl','-q','-fLsS','--proto','=https','--proto-redir','=https','--retry','3','--max-time','300','-o',str(out/filename),geo['url']],check=True)
+            subprocess.run(['curl','-q','-fLsS','--proto','=https','--proto-redir','=https','--retry','8','--retry-delay','15','--max-time','300','-o',str(out/filename),geo['url']],check=True)
             if sha(out/filename)!=geo['sha256']:raise ValueError('Geo data checksum mismatch')
         files=['V2bX','build-info.json','cores.lock.json','geoip.dat','geosite.dat']
         asset=f'V2bX-linux-{arch}.zip'
