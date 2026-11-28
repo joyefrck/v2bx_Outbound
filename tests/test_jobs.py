@@ -99,7 +99,10 @@ check_running_jobs
 
     def test_launch_command_has_no_secrets_or_terminal_pipe(self):
         result = self.shell(self.prep() + '''
-systemd-run() { printf '%s\\n' "$@" > "$WORK_DIR/dispatch"; }
+systemd-run() {
+    case $1 in --version) printf 'systemd 252\\n'; return;; --help) printf '  --collect\\n'; return;; esac
+    printf '%s\\n' "$@" > "$WORK_DIR/dispatch"
+}
 exec 8>"$WORK_DIR/lock"
 submit_job apply
 [[ $BACKGROUND_SUBMITTED == true ]] || exit 2

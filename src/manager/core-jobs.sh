@@ -20,11 +20,12 @@ m_core_job_submit() (
         --arg config_sha "$(m_core_file_hash "$M_CONFIG/config.json")" \
         --arg unit_sha "$(m_core_file_hash "$M_UNIT")" \
         '{action:$action,target:$target,unit:$unit,binary_sha:$binary_sha,config_sha:$config_sha,unit_sha:$unit_sha}' > "$job/job.json" || exit 1
-    if ! systemd-run --quiet --collect --unit="$unit" --property=Type=exec \
-        --property=RuntimeMaxSec=1800 --property=TimeoutStopSec=120 \
-        /bin/bash "$job/manager.sh" __core-worker "$job" > "$job/launch.log" 2>&1; then
+    # The helper picks launch options that the installed systemd accepts (CentOS 7 ships 219).
+    if ! bash -c 'source "$1"; shift; launch_unit "$@"' core-launch "$M_HELPER" \
+        "$unit" 1800 120 "$job/launch.log" /bin/bash "$job/manager.sh" __core-worker "$job"; then
         if ! bash -c 'source "$1"; job_active "$2"' core-launch "$M_HELPER" "$job" && [[ ! -f $job/result.json ]]; then
             printf '{"status":"failed","exit_code":1}\n' > "$job/result.json"
+            bash -c 'source "$1"; show_launch_log "$2"' core-launch "$M_HELPER" "$job/launch.log"
             m_error '后台内核任务启动失败，未修改服务。'; exit 1
         fi
     fi

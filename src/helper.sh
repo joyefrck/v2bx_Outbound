@@ -2,7 +2,7 @@
 # V2bX SOCKS Helper 2.8 - Bash + jq + curl. No Python runtime required.
 set -uo pipefail
 
-VERSION=2.8.1
+VERSION=2.8.2
 HEALTH_ERROR=''
 TASK_DIR='' TX_DIR='' ATOMIC_TMP=''
 TX_ARMED=false
@@ -944,7 +944,9 @@ job_active() {
     local unit state
     unit=$(jq -er '.unit' "$1/job.json" 2>/dev/null) || return 1
     [[ $unit =~ ^v2bx-socks-job-[A-Za-z0-9-]+$ ]] || return 1
-    state=$(systemctl show "$unit.service" --property=ActiveState --value 2>/dev/null) || return 1
+    # systemd 219 (CentOS 7) has no --value; parse the Property=value form instead.
+    state=$(systemctl show "$unit.service" --property=ActiveState 2>/dev/null) || return 1
+    state=${state#ActiveState=}
     [[ $state == active || $state == activating || $state == deactivating ]]
 }
 show_job() {
@@ -972,6 +974,39 @@ check_running_jobs() {
         if job_active "$dir"; then show_job "$dir"; return 1; fi
     done
 }
+systemd_major() {
+    local line=''
+    IFS= read -r line < <(systemd-run --version 2>/dev/null) || true
+    [[ $line =~ ^systemd\ ([0-9]+) ]] || return 1
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+# Usage: launch_unit UNIT MAX_SECONDS STOP_SECONDS LOG COMMAND...
+# Type=exec needs systemd 240. CentOS 7 ships 219 (some builds backport --collect)
+# and has no RuntimeMaxSec, so older systemd limits the worker with timeout(1).
+# --pipe/--pty/--scope would tie execution to the SSH client. Do not use them.
+launch_unit() {
+    local unit=$1 max=$2 stop=$3 log=$4 major help limiter
+    shift 4
+    local -a args=(--quiet --unit="$unit" --property=TimeoutStopSec="$stop")
+    help=$(systemd-run --help 2>&1) || true
+    [[ $help != *--collect* ]] || args+=(--collect)
+    major=$(systemd_major) || major=0
+    if ((major >= 240)); then
+        args+=(--property=Type=exec --property=RuntimeMaxSec="$max")
+    else
+        limiter=$(command -v timeout) || {
+            printf '缺少 timeout 命令，无法在 systemd %s 上限制后台任务时长。\n' "${major/#0/未知版本}" > "$log"
+            return 1
+        }
+        args+=(--property=Type=simple)
+        set -- "$limiter" --signal=TERM --kill-after="$stop" "$max" "$@"
+    fi
+    systemd-run "${args[@]}" "$@" > "$log" 2>&1
+}
+show_launch_log() {
+    ui_line 33 "启动日志：$1" >&2
+    [[ ! -s $1 ]] || tail -n 20 "$1" | sed 's/^/  /' >&2
+}
 submit_job() {
     local action=$1 unit
     command -v systemd-run >/dev/null 2>&1 || { fail '缺少 systemd-run，未修改配置。'; return 1; }
@@ -980,15 +1015,13 @@ submit_job() {
         fail '无法准备后台任务，未修改配置。'; return 1
     fi
     unit=$(jq -er '.unit' "$JOB_DIR/job.json") || return 1
-    # --pipe/--pty/--scope would tie execution to the SSH client. Do not use them.
-    if ! systemd-run --quiet --collect --unit="$unit" --property=Type=exec \
-        --property=RuntimeMaxSec=180 --property=TimeoutStopSec=60 \
-        /bin/bash "$JOB_DIR/v2bx-socks.work/helper.sh" --worker "$JOB_DIR" \
-        > "$JOB_DIR/launch.log" 2>&1; then
+    if ! launch_unit "$unit" 180 60 "$JOB_DIR/launch.log" \
+        /bin/bash "$JOB_DIR/v2bx-socks.work/helper.sh" --worker "$JOB_DIR"; then
         # A lost reply does not imply that systemd rejected the start request.
         if ! job_active "$JOB_DIR" && [[ ! -f $JOB_DIR/result.json ]]; then
             job_result failed 1 || true
             rm -rf "$JOB_DIR/v2bx-socks.work"
+            show_launch_log "$JOB_DIR/launch.log"
             fail '后台任务启动失败，未修改配置。'; return 1
         fi
     fi

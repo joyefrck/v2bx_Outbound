@@ -40,6 +40,8 @@ Debian 12 的镜像源若返回过期索引，或依赖安装失败，管理工�
 
 CentOS 7.9 的 systemd 不提供 `NRestarts`，显式查询这个属性会导致服务读取失败。管理工具 3.4.3 / SOCKS 助手 2.5.1 起读取实际可用的属性，继续校验 `active/running`、主进程 PID、进程启动时间及监听端口；新系统同时保留重启计数检查。真实 systemd 查询错误会显示原始报错，配置失败仍执行回滚。
 
+CentOS 7 的 systemd 为 219，不支持 `Type=exec`、`RuntimeMaxSec` 和 `systemctl show --value`，旧版本添加、删除或恢复 SOCKS 出口以及更新内核时会报 `Unknown assignment Type=exec`。管理工具 3.8.3 / SOCKS 助手 2.8.2 起按 systemd 版本选择后台任务参数：240 及以上继续使用 `Type=exec` 和 `RuntimeMaxSec`；更早版本使用 `Type=simple`，由系统 `timeout` 保留相同的执行时限，并按 `systemd-run --help` 判断是否支持 `--collect`。读取任务状态不再使用 `--value`。后台任务启动失败时终端显示 `launch.log` 的原始内容及路径，配置锁、备份、断线后台执行和失败回滚保持不变。此修复只涉及管理脚本，继续使用 `core-v1.1.0` 内核，无需更新内核。
+
 旧版本修改节点时若出现 `cmp: command not found`，随后提示“配置已被其他操作修改”，是精简系统缺少比较工具造成的误报。管理工具 3.5.1 起使用已有依赖 `sha256sum` 比较文件，保留确认前后的防覆盖检查，并区分文件读取失败与内容变化。更新管理工具后重新修改即可。
 
 首次安装后按提示填写面板地址、API Key、内核、节点 ID 和协议。API Key、DNS 密钥和 SOCKS 密码输入时直接显示，便于核对；支持多个节点共用面板。
